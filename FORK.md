@@ -1,7 +1,7 @@
 # altium-monkey-fast
 
 A performance-focused fork of [altium-monkey](https://github.com/wavenumber-eng/altium_monkey) (tag `v2026.9.22`), used by the
-`git-altium` visual diff. Licensed **AGPL-3.0-or-later** like upstream (see `LICENSE`); anything built on it must be too.
+[altium-visual-diff](https://github.com/bhtdy/altium-visual-diff). Licensed **AGPL-3.0-or-later** like upstream (see `LICENSE`); anything built on it must be too.
 
 Rule for this fork: **every optimization must leave the rendered SVG byte-identical** to upstream on the benchmark corpus.
 
