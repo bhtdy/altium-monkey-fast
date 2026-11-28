@@ -61,6 +61,10 @@ class _PcbLayerIdentityKey:
     native_id: int | None = None
 
 
+_FROM_LEGACY_CACHE: dict[tuple[type, int], "PcbLayerRef"] = {}
+_FROM_V7_CACHE: dict[tuple[type, int], "PcbLayerRef"] = {}
+
+
 @dataclass(frozen=True, eq=False)
 class PcbLayerRef:
     """Stable identity for one PCB layer."""
@@ -181,6 +185,17 @@ class PcbLayerRef:
 
     @classmethod
     def from_legacy(cls, layer: int | PcbLayer) -> "PcbLayerRef":
+        # PcbLayerRef is immutable and this runs for every primitive on every layer pass: resolve each id once.
+        key = (cls, int(layer)) if type(layer) is int or isinstance(layer, PcbLayer) else None
+        if key is not None:
+            cached = _FROM_LEGACY_CACHE.get(key)
+            if cached is None:
+                cached = _FROM_LEGACY_CACHE[key] = cls._from_legacy_uncached(layer)
+            return cached
+        return cls._from_legacy_uncached(layer)
+
+    @classmethod
+    def _from_legacy_uncached(cls, layer: int | PcbLayer) -> "PcbLayerRef":
         legacy_layer = _coerce_legacy_layer(layer)
         if legacy_layer == PcbLayer.TOP:
             return cls.top()
@@ -203,6 +218,16 @@ class PcbLayerRef:
 
     @classmethod
     def from_v7_saved_layer_id(cls, value: int) -> "PcbLayerRef":
+        key = (cls, value) if type(value) is int else None
+        if key is not None:
+            cached = _FROM_V7_CACHE.get(key)
+            if cached is None:
+                cached = _FROM_V7_CACHE[key] = cls._from_v7_saved_layer_id_uncached(value)
+            return cached
+        return cls._from_v7_saved_layer_id_uncached(value)
+
+    @classmethod
+    def _from_v7_saved_layer_id_uncached(cls, value: int) -> "PcbLayerRef":
         saved_layer_id = _native_int(value, field_name="v7_saved_layer_id")
         if saved_layer_id == _SIGNAL_BOTTOM_V7_SAVED_ID:
             return cls.bottom()
