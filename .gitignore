@@ -23,3 +23,7 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Benchmark corpus and output (private designs)
+bench/corpus/
+bench/out/

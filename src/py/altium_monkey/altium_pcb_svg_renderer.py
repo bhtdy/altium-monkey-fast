@@ -8,6 +8,7 @@ composition so record-level to_svg() implementations can plug in incrementally.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import html
@@ -37,12 +38,40 @@ from .altium_pcb_layer_ref import (
     PcbSignalLayerKind,
     coerce_pcb_layer_ref,
 )
+from .altium_record_pcb__svg_support import svg_layer_ref, svg_requested_layer_ref
 
 if TYPE_CHECKING:
     from .altium_pcbdoc import AltiumPcbDoc
     from .altium_board import AltiumBoardOutline, BoardOutlineVertex
     from .altium_resolved_layer_stack import ResolvedLayerStack
 
+
+_LAYER_FILTER_ONLY_TYPES: tuple[type, ...] | None = None
+
+
+def _layer_filter_only_types() -> tuple[type, ...]:
+    """Primitive classes whose to_svg() begins with svg_matches_requested_layer() and has no other layer logic."""
+    global _LAYER_FILTER_ONLY_TYPES
+    if _LAYER_FILTER_ONLY_TYPES is None:
+        from .altium_record_pcb__arc import AltiumPcbArc
+        from .altium_record_pcb__fill import AltiumPcbFill
+        from .altium_record_pcb__region import AltiumPcbRegion
+        from .altium_record_pcb__shapebased_region import AltiumPcbShapeBasedRegion
+        from .altium_record_pcb__text import AltiumPcbText
+        from .altium_record_pcb__track import AltiumPcbTrack
+
+        _LAYER_FILTER_ONLY_TYPES = (
+            AltiumPcbArc,
+            AltiumPcbFill,
+            AltiumPcbRegion,
+            AltiumPcbShapeBasedRegion,
+            AltiumPcbText,
+            AltiumPcbTrack,
+        )
+    return _LAYER_FILTER_ONLY_TYPES
+
+
+_TO_SVG_ACCEPTS_FOR_LAYER: dict[object, bool] = {}
 
 _MIL_TO_MM = 0.0254
 _PX_TO_MM = 25.4 / 96.0
@@ -856,18 +885,74 @@ class PcbSvgRenderer:
         self._stroke_renderer = None
         self._barcode_renderer = None
         self._embedded_font_resolver_cache: dict[str, object | None] = {}
+        # Per-render caches (see _render_scope): primitives indexed by layer, resolved layer stacks, filtered text lists.
+        self._render_depth = 0
+        self._layer_index_cache: dict[tuple[int, str], tuple[object, dict]] = {}
+        self._layer_stack_cache: dict[int, tuple[object, object]] = {}
+        self._linked_text_cache: dict[int, tuple[object, list]] = {}
 
-    @staticmethod
+    @contextmanager
+    def _render_scope(self):
+        """Caches below are only valid while the document is not modified, so they live for one public render call."""
+        self._render_depth += 1
+        try:
+            yield
+        finally:
+            self._render_depth -= 1
+            if self._render_depth == 0:
+                self._layer_index_cache.clear()
+                self._layer_stack_cache.clear()
+                self._linked_text_cache.clear()
+
     def _resolved_layer_stack_safe(
+        self,
         pcbdoc: "AltiumPcbDoc",
     ) -> "ResolvedLayerStack | None":
         """
         Best-effort resolved stack lookup for behavior-preserving consumers.
         """
+        cached = self._layer_stack_cache.get(id(pcbdoc)) if self._render_depth else None
+        if cached is not None and cached[0] is pcbdoc:
+            return cached[1]
         try:
-            return resolved_layer_stack_from_pcbdoc(pcbdoc)
+            stack = resolved_layer_stack_from_pcbdoc(pcbdoc)
         except Exception:
-            return None
+            stack = None
+        if self._render_depth:
+            self._layer_stack_cache[id(pcbdoc)] = (pcbdoc, stack)
+        return stack
+
+    def _layer_index(self, collection: Sequence[object], key_of) -> dict:
+        """Group a primitive collection by layer once per render, keeping the original order inside each group."""
+        key = (id(collection), key_of.__name__)
+        cached = self._layer_index_cache.get(key)
+        if cached is not None and cached[0] is collection and cached[2] == len(collection):
+            return cached[1]
+        index: dict = {}
+        for primitive in collection:
+            index.setdefault(key_of(primitive), []).append(primitive)
+        if self._render_depth:
+            self._layer_index_cache[key] = (collection, index, len(collection))
+        return index
+
+    def _prefilter_for_layer(
+        self, collection: Sequence[object], layer: "PcbLayer | PcbLayerRef"
+    ) -> Sequence[object]:
+        """
+        Narrow a collection to the primitives that can render on ``layer``.
+
+        Only primitive types whose ``to_svg`` starts with the plain layer filter are narrowed; everything else (pads, vias,
+        polygons, ...) decides per layer itself and is passed through untouched. Without this every primitive is offered
+        to every layer, which is O(layers x primitives) calls into ``to_svg``.
+        """
+        if not self._render_depth or len(collection) < 8:
+            return collection
+        if not isinstance(collection[0], _layer_filter_only_types()):
+            return collection
+        requested = svg_requested_layer_ref(layer)
+        if requested is None:
+            return collection
+        return self._layer_index(collection, svg_layer_ref).get(requested, ())
 
     def _text_renderers(self) -> tuple[object | None, object | None, object | None]:
         """
@@ -1009,10 +1094,11 @@ class PcbSvgRenderer:
         pcbdoc: "AltiumPcbDoc",
         project_parameters: dict[str, str] | None = None,
     ) -> str:
-        layers = self._collect_visible_layers(pcbdoc)
-        return self._render_svg_document(
-            pcbdoc, layers, project_parameters=project_parameters
-        )
+        with self._render_scope():
+            layers = self._collect_visible_layers(pcbdoc)
+            return self._render_svg_document(
+                pcbdoc, layers, project_parameters=project_parameters
+            )
 
     def render_board_outline_only(
         self,
@@ -1022,11 +1108,20 @@ class PcbSvgRenderer:
         """
         Render only board-outline geometry in an SVG scene.
         """
-        return self._render_svg_document(
-            pcbdoc, [], project_parameters=project_parameters
-        )
+        with self._render_scope():
+            return self._render_svg_document(
+                pcbdoc, [], project_parameters=project_parameters
+            )
 
     def render_layers(
+        self,
+        pcbdoc: "AltiumPcbDoc",
+        project_parameters: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        with self._render_scope():
+            return self._render_layers_scoped(pcbdoc, project_parameters)
+
+    def _render_layers_scoped(
         self,
         pcbdoc: "AltiumPcbDoc",
         project_parameters: dict[str, str] | None = None,
@@ -1073,6 +1168,22 @@ class PcbSvgRenderer:
 
         This avoids rescanning all primitives for board and layer passes separately.
         """
+        with self._render_scope():
+            return self._render_board_and_layers_scoped(
+                pcbdoc,
+                project_parameters,
+                include_board=include_board,
+                include_board_outline_in_layers=include_board_outline_in_layers,
+            )
+
+    def _render_board_and_layers_scoped(
+        self,
+        pcbdoc: "AltiumPcbDoc",
+        project_parameters: dict[str, str] | None = None,
+        *,
+        include_board: bool = True,
+        include_board_outline_in_layers: bool = True,
+    ) -> tuple[str | None, dict[str, str]]:
         layers = self._collect_visible_layers(pcbdoc)
         board_cache = self._build_render_cache(
             pcbdoc,
@@ -3206,7 +3317,7 @@ class PcbSvgRenderer:
         Render a primitive collection with standardized kwargs.
         """
         elements: list[str] = []
-        for primitive in collection:
+        for primitive in self._prefilter_for_layer(collection, layer):
             if self._should_skip_primitive_for_svg(primitive):
                 continue
             to_svg = getattr(primitive, "to_svg", None)
@@ -3235,7 +3346,11 @@ class PcbSvgRenderer:
         Render a migrated primitive collection for a V7-only layer reference.
         """
         elements: list[str] = []
-        for primitive in collection:
+        if self._render_depth and len(collection) >= 8:
+            candidates = self._layer_index(collection, self._primitive_layer_ref).get(layer.ref, ())
+        else:
+            candidates = collection
+        for primitive in candidates:
             if self._should_skip_primitive_for_svg(primitive):
                 continue
             primitive_ref = self._primitive_layer_ref(primitive)
@@ -3266,7 +3381,7 @@ class PcbSvgRenderer:
         Render region primitives with per-object copper-region color semantics.
         """
         elements: list[str] = []
-        for primitive in collection:
+        for primitive in self._prefilter_for_layer(collection, layer):
             if self._should_skip_primitive_for_svg(primitive):
                 continue
             to_svg = getattr(primitive, "to_svg", None)
@@ -3312,7 +3427,22 @@ class PcbSvgRenderer:
     def _to_svg_accepts_for_layer(to_svg: Any) -> bool:
         """
         Check whether a primitive to_svg callable accepts a for_layer kwarg.
+
+        The answer only depends on the function, so it is computed once per function instead of once per primitive
+        (inspect.signature is slow and this runs for every primitive on every layer).
         """
+        key = getattr(to_svg, "__func__", to_svg)
+        try:
+            return _TO_SVG_ACCEPTS_FOR_LAYER[key]
+        except KeyError:
+            pass
+        except TypeError:  # unhashable callable
+            return PcbSvgRenderer._inspect_accepts_for_layer(to_svg)
+        result = _TO_SVG_ACCEPTS_FOR_LAYER[key] = PcbSvgRenderer._inspect_accepts_for_layer(to_svg)
+        return result
+
+    @staticmethod
+    def _inspect_accepts_for_layer(to_svg: Any) -> bool:
         try:
             signature = inspect.signature(to_svg)
         except (TypeError, ValueError):
@@ -3614,11 +3744,17 @@ class PcbSvgRenderer:
     ) -> list[str]:
         tt_renderer, stroke_renderer, barcode_renderer = self._text_renderers()
         font_resolver = self._embedded_font_resolver(pcbdoc)
-        texts = [
-            text
-            for text in pcbdoc.texts
-            if self._should_render_component_linked_text(pcbdoc, text)
-        ]
+        cached = self._linked_text_cache.get(id(pcbdoc.texts)) if self._render_depth else None
+        if cached is not None and cached[0] is pcbdoc.texts:
+            texts = cached[1]
+        else:
+            texts = [
+                text
+                for text in pcbdoc.texts
+                if self._should_render_component_linked_text(pcbdoc, text)
+            ]
+            if self._render_depth:
+                self._linked_text_cache[id(pcbdoc.texts)] = (pcbdoc.texts, texts)
         return self._render_primitive_collection(
             ctx,
             texts,
