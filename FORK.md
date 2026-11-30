@@ -28,7 +28,7 @@ python bench\compare.py        # renders corpus + examples/assets with upstream 
 * The renderer offers **every primitive to every layer** (`O(layers x primitives)`): PMU's 4,594 tracks became 92,264 `to_svg`
   calls, almost all of which return `[]` after a layer test. Tracks, arcs, texts, fills and regions are now grouped by layer once
   per render (`_prefilter_for_layer`); pads, vias and polygons decide per layer inside `to_svg` and are untouched.
-* `inspect.signature` was called for each of those calls (about 40 % of the time). It is now cached per function.
+* `inspect.signature` is cached per function (it took about 40 % of the time when called for each of those calls).
 * `PcbLayerRef.from_legacy` / `from_v7_saved_layer_id` build a frozen object per call; they are memoized.
 * The resolved layer stack was rebuilt 5x per render, and the component-linked text list once per layer; both are cached for the
   duration of one public `render_*` call (`_render_scope`), so editing a document between renders is still safe.
