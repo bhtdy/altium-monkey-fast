@@ -617,12 +617,15 @@ def _section_key_entries(
                 "SectionKeys has an empty or duplicate LibRef",
                 stream="SectionKeys",
             )
-        if not section_key or "/" in section_key or "\\" in section_key:
+        if not section_key:
             raise SchLibContainerError(
                 "malformed",
                 "SectionKeys target is not a top-level storage key",
                 stream="SectionKeys",
             )
+        # Altium writes the truncated name before sanitizing it, so a "/" in the
+        # component name (U_MICROCHIP-...-30I/PT) is stored as "_" in the storage name.
+        section_key = sanitize_stream_name(section_key)
         folded = section_key.casefold()
         if folded in folded_keys:
             raise SchLibContainerError(
